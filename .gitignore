@@ -1,0 +1,13 @@
+node_modules/
+*.key
+*.pem
+*.pub
+*.txt
+*.log
+*.jsonl
+*.html
+private*/
+.env*
+*pair*.json
+*public*.json
+!.gitignore
