@@ -65,6 +65,8 @@ export class Device {
     this.links=new Map()
     this.questions=new Map()
     this.states=new Map()
+    this.history=new Map()
+    this.heads=new Map()
     this.incoming='正在启动'
     this.closed=false
     this.connect()
@@ -83,6 +85,8 @@ export class Device {
     this.links.clear()
     this.questions.clear()
     this.states.clear()
+    this.history.clear()
+    this.heads.clear()
     this.mesh?.dispose()
   }
   dispose() { this.closed=true; this.closeLinks() }
@@ -105,6 +109,8 @@ export class Device {
     link.onDisconnect(()=>{
       if (link!==this.links.get(name)) return
       this.states.delete(name)
+      this.heads.delete(name)
+      for (const k of this.history.keys()) if(k.startsWith(name+'/')) this.history.delete(k)
       for (const [k,q] of this.questions) if(q.peer===name) this.questions.delete(k)
     })
     link.onEvent(frame=>{
@@ -119,10 +125,15 @@ export class Device {
   async check() {
     await Promise.all(this.p.peers.map(async({name})=>{
       const link=this.get(name)
-      const start=Date.now()
+      const cold=!link.connected
+      const started=Date.now()
       try {
+        await link.ready()
+        const start=Date.now()
         const info=await link.request('sysinfo',{},30000,{retries:0})
-        if (this.links.get(name)===link) this.states.set(name,{ms:Date.now()-start,build:String(info.build||'')})
+        const connectMs=cold ? start-started : this.states.get(name)?.connectMs
+        if (this.links.get(name)===link) this.states.set(name,{ms:Date.now()-start,build:String(info.build||''),
+          ...(connectMs===undefined?{}:{connectMs})})
       } catch(e) { if (this.links.get(name)===link) this.states.set(name,{issue:reason(e)}) }
     }))
     return this.status()
@@ -134,6 +145,7 @@ export class Device {
     const call=(op,args)=>link.request(op,args,60000,{retries:0})
     if(action==='sessions') {
       const list=await call('agent.sessions',{})
+      this.heads.set(peer,new Map(list.sessions.slice(0,160).map(s=>[s.sessionId,s.seq])))
       return {sessions:list.sessions.filter(s=>sessionPattern.test(s.sessionId)).slice(0,160)
         .map(({sessionId,live,cwd,seq})=>({sessionId,live,folder:cwd?.split(/[\\/]/).pop()||'',seq}))}
     }
@@ -141,17 +153,40 @@ export class Device {
     if(action==='send') {
       if(typeof text!=='string'||!text.trim()||text.length>12000||!['auto','steer','queue'].includes(mode??'auto')) throw Error('invalid send')
       const ack=await call('agent.note',{sessionId,text:text.trim(),mode:mode??'auto'})
+      if(!this.heads.has(peer))this.heads.set(peer,new Map())
+      this.heads.get(peer).set(sessionId,Number(ack.seq)||0)
       return {accepted:ack.accepted===true,mode:ack.mode??mode??'auto',sessionId}
     }
     if(action==='events') {
-      const rows=(await call('agent.sessions',{})).sessions
-      const row=rows.find(s=>s.sessionId===sessionId)
-      const pending=[...this.questions.values()].filter(q=>q.peer===peer&&q.sessionId===sessionId)
-      if(!row?.live) return {sleeping:true,events:[],pending}
-      const log=await call('agent.events',{sessionId,fromSeq:Math.max(0,row.seq-120),limit:150})
-      const events=log.events.filter(e=>['user/message','assistant/message'].includes(e.type)&&e.text)
-        .slice(-24).map(e=>({seq:e.seq,role:e.type.split('/')[0],text:String(e.text).slice(0,8000)}))
-      return {seq:log.seq,events,pending}
+      const key=peer+'/'+sessionId
+      const pending=()=>[...this.questions.values()].filter(q=>q.peer===peer&&q.sessionId===sessionId)
+      const old=this.history.get(key)
+      const head=this.heads.get(peer)?.get(sessionId)??0
+      const read=fromSeq=>call('agent.events',{sessionId,fromSeq,limit:150})
+      let log,reset=false
+      try {
+        const from=old?.next??Math.max(0,head-120)
+        log=await read(from)
+        if(log.seq+1<from || log.seq-from>=150){
+          reset=true
+          log=await read(Math.max(0,log.seq-120))
+        }
+      }catch(e){
+        if(!/no live handle/.test(String(e.message)))throw e
+        this.history.delete(key)
+        return {sleeping:true,events:[],pending:pending()}
+      }
+      const delta=log.events.filter(e=>['user/message','assistant/message'].includes(e.type)&&e.text)
+        .map(e=>({seq:e.seq,role:e.type.split('/')[0],text:String(e.text).slice(0,8000)}))
+      const events=[...(reset?[]:old?.events??[]),...delta].slice(-24)
+      // The wire cursor is inclusive. Advance from materialized events only.
+      const next=log.events.length?log.events.at(-1).seq+1:(reset?0:old?.next??0)
+      if(this.links.get(peer)===link&&link.connected&&this.history.get(key)===old){
+        this.history.delete(key)
+        if(this.history.size>=8)this.history.delete(this.history.keys().next().value)
+        this.history.set(key,{next,events})
+      }
+      return {seq:log.seq,events,pending:pending()}
     }
     if(action==='answer') {
       const k=peer+'/'+qid,q=this.questions.get(k)

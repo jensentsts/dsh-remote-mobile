@@ -126,7 +126,8 @@ window.__ModuleLoader__.load({
           status.issue&&h('p',{className:'err'},status.issue),
           h('div',{className:'line'},...status.peers.map(m=>h('button',{key:m.name,disabled:busy,className:'host',onClick:()=>perform(()=>enter(m.name))},
             h('i',{className:'dot '+(m.online?'lit':'')}),h('span',{},h('b',{},m.name),
-             h('small',{},m.issue||(m.online?'在线 · '+(m.ms||0)+' ms':'点按连接'))),h('span',{},'›'))))),
+             h('small',{},m.issue||(m.online?'在线 · 往返 '+(m.ms??'—')+' ms':'点按连接')),
+             m.online&&m.connectMs!=null&&h('small',{},'建连 '+m.connectMs+' ms（含验证）')),h('span',{},'›'))))),
         h('p',{className:'muted'},'点设备进入远程会话。手机与电脑都连向中心，家里和外出使用相同入口。'),
         h('details',{},h('summary',{},'连接管理'),h('p',{},'本机名称 · '+status.node),h('div',{className:'row'},
           button('重新连接',()=>perform(async()=>setStatus(await request('reconnect')))),forget)))
